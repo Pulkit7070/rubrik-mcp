@@ -34,6 +34,7 @@ def test_server_imports_cleanly():
     # ...but a real mutation is still caught in any operation position / after a comment
     ("query Q { a }\nmutation M { b }", True),
     ("# go\nmutation M { b }", True),
+    ('query Q { a } # "\nmutation M { b } # "', True),
 ])
 def test_is_mutation(op, expected):
     assert server._is_mutation(op) is expected
@@ -268,6 +269,30 @@ def test_execute_operation_passes_query_through():
         result = server.rsc_execute_operation("query { accountId }")
     assert result.get("error") != "mutation_blocked"
     inst.execute.assert_called_once()
+
+def test_execute_operation_keeps_multiline_query_with_comment():
+    op = "query {\n  # list clusters\n  clusterConnection { nodes { id } }\n}"
+    inst = MagicMock()
+    inst.execute.return_value = {"data": {}}
+    with patch.object(server, "RSCClient", return_value=inst):
+        result = server.rsc_execute_operation(op)
+    assert "error" not in result
+    assert inst.execute.call_args.args[0] == op
+
+def test_execute_operation_preserves_string_literal_whitespace():
+    op = 'query { vSphereVmNewConnection(filter: [{field: NAME, texts: ["Prod  DB"]}]) { count } }'
+    inst = MagicMock()
+    inst.execute.return_value = {"data": {}}
+    with patch.object(server, "RSCClient", return_value=inst):
+        server.rsc_execute_operation(op)
+    assert '"Prod  DB"' in inst.execute.call_args.args[0]
+
+def test_execute_operation_blocks_mutation_hidden_behind_comment_quote():
+    op = 'query Q { accountId } # "\nmutation M { takeOnDemandSnapshot(input: {}) { id } } # "'
+    with patch.object(server, "RSCClient") as mock_client:
+        result = server.rsc_execute_operation(op)
+        mock_client.assert_not_called()
+    assert result["error"] == "mutation_blocked"
 
 
 # ── 9. Write-tool validation (mock client; no live calls) ────────────────────
@@ -552,3 +577,26 @@ def test_get_sla_domains_retention_lock_fetches_all_pages():
     assert call_kwargs[1].get("max_records") is None
     assert result["returned"] == 2
     assert {d["id"] for d in result["sla_domains"]} == {"s8", "s9"}
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85", "\x0b", "\x0c"])
+def test_execute_operation_blocks_mutation_after_unicode_line_separator(sep):
+    op = "fragment F on AsyncRequestStatus { id } #x" + sep + "mutation M { takeOnDemandSnapshot(input: {}) { ...F } }"
+    with patch.object(server, "RSCClient") as mock_client:
+        result = server.rsc_execute_operation(op)
+        mock_client.assert_not_called()
+    assert result["error"] == "mutation_blocked"
+
+def test_execute_operation_denylist_applies_after_unicode_line_separator(tmp_path, monkeypatch):
+    pol = server.policy.Policy({**server.policy.default_data(), "queries": {"allow_by_default": True, "allowed": [], "denied": ["secretField"]}})
+    monkeypatch.setattr(server, "_get_policy", lambda: pol)
+    with patch.object(server, "RSCClient") as mock_client:
+        result = server.rsc_execute_operation("fragment F on Query { secretField } #x\u2028query { ...F }")
+        mock_client.assert_not_called()
+    assert result["blocked_fields"] == ["secretField"]
+
+def test_execute_operation_unparseable_query_with_unicode_separator_is_blocked_cleanly():
+    with patch.object(server, "RSCClient") as mock_client:
+        result = server.rsc_execute_operation("query { accountId # hi\u2028secretField")
+        mock_client.assert_not_called()
+    assert result["error"] == "query_blocked_by_policy"

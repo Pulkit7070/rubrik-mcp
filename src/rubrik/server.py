@@ -393,6 +393,7 @@ def _rsc_credentials_problem() -> Exception | None:
     return None
 
 
+_AMBIGUOUS_LINE_BREAKS = str.maketrans({c: "\n" for c in "\u2028\u2029\x85\x0b\x0c"})
 _MUTATION_RE = re.compile(r'\bmutation\b', re.IGNORECASE)
 # GraphQL string literals (block + single-line) and "#" comments. Stripped before
 # the mutation check so the keyword inside a string or comment is not a false
@@ -408,7 +409,17 @@ def _is_mutation(operation: str) -> bool:
     # caught), and only over-blocks in the rare case of a field literally named
     # "mutation" — the safe failure direction for a mutation-blocking gate.
     stripped = _GQL_COMMENT_RE.sub("", _GQL_STRING_RE.sub("", operation))
-    return bool(_MUTATION_RE.search(stripped))
+    if _MUTATION_RE.search(stripped):
+        return True
+    try:
+        document = parse(operation, no_location=True)
+    except GraphQLSyntaxError:
+        return False
+    return any(
+        isinstance(d, gql_ast.OperationDefinitionNode)
+        and d.operation == gql_ast.OperationType.MUTATION
+        for d in document.definitions
+    )
 
 
 def _root_query_fields(operation: str) -> list[str]:
@@ -2089,7 +2100,7 @@ def rsc_execute_operation(
     operation: str,
     variables: dict[str, Any] | None = None,
 ) -> dict:
-    operation = re.sub(r'\s+', ' ', operation).strip()
+    operation = operation.translate(_AMBIGUOUS_LINE_BREAKS).strip()
 
     if _is_mutation(operation):
         return {
